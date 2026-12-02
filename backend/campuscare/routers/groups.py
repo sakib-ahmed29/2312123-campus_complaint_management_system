@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Annotated
 
+from sqlalchemy import delete
+
 from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlmodel import Session, select
 
@@ -81,10 +83,8 @@ def delete_group(group_id: int, user: Annotated[User, Depends(current_user)],
     group = session.get(Group, group_id)
     if not group or group.owner_id != user.id:
         raise HTTPException(404, "Group not found")
-    for row in session.exec(select(GroupRecord).where(GroupRecord.group_id == group_id)).all():
-        session.delete(row)
-    for row in session.exec(select(GroupMember).where(GroupMember.group_id == group_id)).all():
-        session.delete(row)
+    session.exec(delete(GroupRecord).where(GroupRecord.group_id == group_id))
+    session.exec(delete(GroupMember).where(GroupMember.group_id == group_id))
     session.delete(group)
     session.commit()
     return Response(status_code=204)
