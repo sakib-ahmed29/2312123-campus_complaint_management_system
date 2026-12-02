@@ -15,10 +15,10 @@ import jwt
 import pytest
 from datetime import timedelta
 from fastapi.testclient import TestClient
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from campuscare.database import engine
-from campuscare.models import User
+from campuscare.models import Group, GroupMember, GroupRecord, User
 from campuscare.utils import now
 from main import app
 
@@ -356,3 +356,94 @@ def test_user_export_respects_status_and_role_filters(client):
     admins = client.get("/api/v1/admin/export/users?role=admin", headers=headers(admin_token))
     assert "export-admin@example.test" in admins.text
     assert "export-target@example.test" not in admins.text
+
+def create_group_with_children(client, suffix):
+    owner_email = f"group-owner-{suffix}@example.test"
+    member_email = f"group-member-{suffix}@example.test"
+    signup(client, owner_email)
+    owner_token = login(client, owner_email)
+    member_id = signup(client, member_email)
+    member_token = login(client, member_email)
+
+    created_group = client.post(
+        "/api/v1/groups",
+        headers=headers(owner_token),
+        json={"name": f"Deletion test group {suffix}"},
+    )
+    assert created_group.status_code == 201, created_group.text
+    group_id = created_group.json()["id"]
+
+    added_member = client.post(
+        f"/api/v1/groups/{group_id}/members",
+        headers=headers(owner_token),
+        json={"user_id": member_id, "can_create": True, "can_edit": False, "can_assign": False},
+    )
+    assert added_member.status_code == 200, added_member.text
+
+    created_record = client.post(
+        f"/api/v1/groups/{group_id}/records",
+        headers=headers(member_token),
+        json={"title": f"Test record {suffix}", "body": "A child record for deletion regression coverage."},
+    )
+    assert created_record.status_code == 201, created_record.text
+    return group_id, owner_token, created_record.json()["id"]
+
+
+def assert_group_and_children_deleted(group_id):
+    with Session(engine) as db:
+        assert db.get(Group, group_id) is None
+        assert db.exec(select(GroupMember).where(GroupMember.group_id == group_id)).all() == []
+        assert db.exec(select(GroupRecord).where(GroupRecord.group_id == group_id)).all() == []
+
+
+def test_group_owner_can_delete_group_with_members_and_records(client):
+    group_id, owner_token, _ = create_group_with_children(client, "owner-delete")
+
+    response = client.delete(f"/api/v1/groups/{group_id}", headers=headers(owner_token))
+
+    assert response.status_code == 204, response.text
+    assert_group_and_children_deleted(group_id)
+
+
+def test_admin_can_delete_group_with_members_and_records(client):
+    admin_id = signup(client, "group-delete-admin@example.test")
+    with Session(engine) as db:
+        admin = db.get(User, admin_id)
+        admin.role = "admin"
+        db.add(admin)
+        db.commit()
+    admin_token = login(client, "group-delete-admin@example.test")
+    group_id, _, _ = create_group_with_children(client, "admin-delete")
+
+    response = client.delete(f"/api/v1/admin/groups/{group_id}", headers=headers(admin_token))
+
+    assert response.status_code == 204, response.text
+    assert_group_and_children_deleted(group_id)
+
+
+def test_admin_bulk_delete_groups_removes_children_and_preserves_other_groups(client):
+    admin_id = signup(client, "bulk-group-delete-admin@example.test")
+    with Session(engine) as db:
+        admin = db.get(User, admin_id)
+        admin.role = "admin"
+        db.add(admin)
+        db.commit()
+    admin_token = login(client, "bulk-group-delete-admin@example.test")
+
+    deleted_group_id, _, _ = create_group_with_children(client, "bulk-delete-target")
+    retained_group_id, _, retained_record_id = create_group_with_children(client, "bulk-delete-retained")
+
+    response = client.post(
+        "/api/v1/admin/groups/bulk-delete",
+        headers=headers(admin_token),
+        json=[deleted_group_id, deleted_group_id, 999999],
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["deleted_ids"] == [deleted_group_id]
+    assert_group_and_children_deleted(deleted_group_id)
+    with Session(engine) as db:
+        assert db.get(Group, retained_group_id) is not None
+        assert db.exec(select(GroupMember).where(GroupMember.group_id == retained_group_id)).all()
+        assert db.get(GroupRecord, retained_record_id) is not None
+
